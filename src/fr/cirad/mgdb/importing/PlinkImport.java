@@ -131,7 +131,7 @@ public class PlinkImport extends RefactoredImport<PlinkImportParameters> {
     public static void main(String[] args) throws Exception
     {
         if (args.length < 7)
-            throw new Exception("You must pass 7 parameters as arguments: DATASOURCE name, PROJECT name, RUN name, TECHNOLOGY string, MAP file, and PED file, assembly name! An optional 8th parameter supports values '1' (empty project data before importing) and '2' (empty all variant data before importing, including marker list).");
+            throw new Exception("You must pass 7 parameters as arguments: DATASOURCE name, PROJECT name, RUN name, TECHNOLOGY string, PED file, MAP file, and assembly name! An optional 8th parameter supports values '1' (empty project data before importing) and '2' (empty all variant data before importing, including marker list).");
 
         File mapFile = new File(args[4]);
         if (!mapFile.exists() || mapFile.length() == 0)
@@ -151,30 +151,29 @@ public class PlinkImport extends RefactoredImport<PlinkImportParameters> {
             LOG.warn("Unable to parse input mode. Using default (0): overwrite run if exists.");
         }
         PlinkImport instance = new PlinkImport();
-        //instance.setMaxExpectedAlleleCount(2);
-        //instance.importToMongo(args[0], args[1], args[2], args[3], new File(args[4]).toURI().toURL(), new File(args[5]), null, false, true, args[6], mode);
+        instance.setMaxExpectedAlleleCount(2);
         PlinkImportParameters params = new PlinkImportParameters(
                 args[0], //sModule
                 args[1], //sProject
                 args[2], //sRun
                 args[3], //sTechnology
                 null, // nPloidy
-                args[5], //assemblyName
+                args[6], //assemblyName
                 null, //sampleToIndividualMap
                 false,//fSkipMonomorphic
                 mode,//importMode
                 new File(args[4]).toURI().toURL(), //mainFileUrl
                 new File(args[5]).toURI().toURL(),
-                false
+                true //fCheckConsistencyBetweenSynonyms
         );
-        new PlinkImport().importToMongo(params);
+        instance.importToMongo(params);
 
     }
 
     @Override
     protected long doImport(PlinkImportParameters params, MongoTemplate mongoTemplate, GenotypingProject project, ProgressIndicator progress, Integer createdProject) throws Exception {
         String sModule = params.getModule();
-        String sProject = params.getRun();
+        String sProject = params.getProject();
         String sRun = params.getRun();
         String assemblyName = params.getAssemblyName();
         Map<String, String> sampleToIndividualMap = params.getSampleToIndividualMap();
@@ -219,6 +218,7 @@ public class PlinkImport extends RefactoredImport<PlinkImportParameters> {
         // Create the necessary samples
         progress.setPercentageEnabled(false);
         createCallSetsSamplesIndividuals(new ArrayList<>(orderedIndOrSpToPopulationMap.keySet()), mongoTemplate, project.getId(), sRun, sampleToIndividualMap, progress);
+        setSamplesPersisted(true);
 
         if (progress.getError() != null || progress.isAborted())
             return createdProject;
@@ -336,6 +336,9 @@ public class PlinkImport extends RefactoredImport<PlinkImportParameters> {
         final int cIndividuals = nIndividuals;
         final AtomicInteger nFinishedVariantCount = new AtomicInteger(0);
         final AtomicLong memoryPool = new AtomicLong(0);
+        // Blocks are written in marker order (rather than in the order threads finish them) so that the output file
+        // follows the MAP file, which determines how lines referring to the same variant are handled when importing
+        final AtomicInteger nextBlockToWrite = new AtomicInteger(0);
         Thread[] transposeThreads = new Thread[nConcurrentThreads];
         Type[] variantTypes = new Type[variants.length];
         Arrays.fill(variantTypes, null);
@@ -500,13 +503,22 @@ public class PlinkImport extends RefactoredImport<PlinkImportParameters> {
                                             variantTypes[blockStart + marker] = variantType;
                                         }
                                     }
+                                }
 
-                                    synchronized (outputWriter) {
-                                        outputWriter.write(variantName);
+                                synchronized (outputWriter) {
+                                    while (nextBlockToWrite.get() != blockIndex) {    // wait for previous blocks to be written
+                                        if (progress.getError() != null || progress.isAborted())
+                                            return;
+                                        outputWriter.wait(1000);
+                                    }
+                                    for (int marker = 0; marker < blockSize; marker++) {
+                                        outputWriter.write(variants[blockStart + marker]);
                                         outputWriter.write("\t");
-                                        outputWriter.write(variantLine);
+                                        outputWriter.append(transposed.get(marker), 1, transposed.get(marker).length());  // Skip the leading tab
                                         outputWriter.write("\n");
                                     }
+                                    nextBlockToWrite.incrementAndGet();
+                                    outputWriter.notifyAll();
                                 }
 
                                 progress.setCurrentStepProgress(nFinishedVariantCount.addAndGet(blockSize) * 100 / variants.length);

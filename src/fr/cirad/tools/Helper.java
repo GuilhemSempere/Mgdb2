@@ -35,7 +35,7 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
-import org.apache.commons.lang.StringUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.log4j.Logger;
 import org.bson.Document;
 import org.springframework.data.mongodb.core.MongoTemplate;
@@ -365,6 +365,41 @@ public class Helper {
     public static long estimDocCount(String sModule,String collName) {
     	return estimDocCount(MongoTemplateManager.get(sModule), collName);
     }
+
+    /** Matches the sequence field of a variant's position, whether it is stored as the default reference position or for a given assembly */
+    private static final java.util.regex.Pattern SEQUENCE_FIELD_PATTERN = java.util.regex.Pattern.compile(
+    		"(" + java.util.regex.Pattern.quote(fr.cirad.mgdb.model.mongo.subtypes.AbstractVariantData.FIELDNAME_REFERENCE_POSITION) + "|" + java.util.regex.Pattern.quote(fr.cirad.mgdb.model.mongo.subtypes.AbstractVariantData.FIELDNAME_POSITIONS) + "\\.\\d+)\\." + java.util.regex.Pattern.quote(ReferencePosition.FIELDNAME_SEQUENCE));
+
+    /**
+     * Tells whether a query on the variant collection (or on a temporary copy of it) filters on sequence.
+     *
+     * The compound sequence / position indexes are built with IExportHandler.collationObj, and MongoDB only uses them for string comparisons
+     * when the query has that same collation: without it, a filter on sequence makes the query scan the whole collection (or all variants
+     * within the position range, whatever their sequence). Conversely, the other indexes (_id, variant type...) use the simple collation,
+     * so a query that does not filter on sequence (e.g. on variant IDs) must be run without collation to remain able to use them.
+     *
+     * @param query a query document (Document / BasicDBObject), or a list of criteria (e.g. BasicDBList)
+     * @return true if any field of the query (at any nesting level) is a variant position's sequence
+     */
+    public static boolean isFilteringOnSequence(Object query) {
+        if (query instanceof Map)
+            for (Map.Entry<?, ?> entry : ((Map<?, ?>) query).entrySet()) {
+                if ((entry.getKey() instanceof String && SEQUENCE_FIELD_PATTERN.matcher((String) entry.getKey()).matches()) || isFilteringOnSequence(entry.getValue()))
+                    return true;
+            }
+        else if (query instanceof Collection)
+            for (Object item : (Collection<?>) query)
+                if (isFilteringOnSequence(item))
+                    return true;
+        return false;
+    }
+
+    /**
+     * @return IExportHandler.collationObj if the query filters on sequence, null (i.e. no collation) otherwise. See isFilteringOnSequence()
+     */
+    public static com.mongodb.client.model.Collation getPositionCollationIfFilteringOnSequence(Object query) {
+        return isFilteringOnSequence(query) ? IExportHandler.collationObj : null;
+    }
     
     public static long estimDocCount(String sModule, Class documentClass) {
     	return estimDocCount(MongoTemplateManager.get(sModule), documentClass);
@@ -385,9 +420,9 @@ public class Helper {
         return t -> map.putIfAbsent(keyExtractor.apply(t), Boolean.TRUE) == null;
     }
 
-    public static HashMap<Integer /*project*/, List<String /*runs*/>> getRunsByProjectInCallsetCollection(Collection<Callset> samples) {
+    public static HashMap<Integer /*project*/, List<String /*runs*/>> getRunsByProjectInCallsetCollection(Collection<Callset> callsets) {
 		HashMap<Integer, List<String>> runsByProject = new HashMap<>();
-		for (String projectAndRun : samples.stream().map(sp -> sp.getProjectId() + ID_SEPARATOR + sp.getRun()).distinct().collect(Collectors.toList())) {
+		for (String projectAndRun : callsets.stream().map(sp -> sp.getProjectId() + ID_SEPARATOR + sp.getRun()).distinct().collect(Collectors.toList())) {
 			String[] separateIDs = projectAndRun.split(ID_SEPARATOR);
 			int projId = Integer.parseInt(separateIDs[0]);
 			List<String> projectRuns = runsByProject.get(projId);
@@ -464,7 +499,7 @@ public class Helper {
         }
     }
     
-    static public List<BasicDBObject> getIntervalQueries(int nIntervalCount, Collection<String> sequences, String variantType, long rangeMin, long rangeMax, BasicDBList variantQueryDBListToMerge) {
+    static public List<BasicDBObject> getIntervalQueries(int nIntervalCount, Collection<String> sequences, Collection<String> variantTypes, long rangeMin, long rangeMax, BasicDBList variantQueryDBListToMerge) {
         String refPosPathWithTrailingDot = Assembly.getThreadBoundVariantRefPosPath() + ".";
         final int intervalSize = (int) Math.ceil(Math.max(1, ((rangeMax - rangeMin) / (nIntervalCount - 1))));
 
@@ -473,8 +508,8 @@ public class Helper {
             BasicDBObject initialMatchStage = new BasicDBObject();
             if (sequences != null && !sequences.isEmpty())
                 initialMatchStage.put(refPosPathWithTrailingDot + ReferencePosition.FIELDNAME_SEQUENCE, new BasicDBObject("$in", sequences));
-            if (variantType != null)
-                initialMatchStage.put(VariantData.FIELDNAME_TYPE, variantType);
+            if (variantTypes != null && !variantTypes.isEmpty())
+                initialMatchStage.put(VariantData.FIELDNAME_TYPE, new BasicDBObject("$in", variantTypes));
             BasicDBObject positionSettings = new BasicDBObject();
             positionSettings.put("$gte", rangeMin + (i*intervalSize));
             positionSettings.put(i < nIntervalCount - 1 ? "$lt" : "$lte", i < nIntervalCount - 1 ? rangeMin + ((i+1)*intervalSize) : rangeMax);
@@ -487,7 +522,7 @@ public class Helper {
         return result;
     }
     
-    static public boolean findDefaultRangeMinMax(String sModule, Collection<Integer> nProjectIDs, String tmpCollName /* if null, main variant coll is used*/, String variantType, Collection<String> sequences, Long start, Long end, Long minMaxresult[])
+    static public boolean findDefaultRangeMinMax(String sModule, Collection<Integer> nProjectIDs, String tmpCollName /* if null, main variant coll is used*/, Collection<String> variantTypes, Collection<String> sequences, Long start, Long end, Long minMaxresult[])
     {
         final MongoTemplate mongoTemplate = MongoTemplateManager.get(sModule);
         String refPosPathWithTrailingDot = Assembly.getThreadBoundVariantRefPosPath() + ".";
@@ -505,8 +540,8 @@ public class Helper {
                 posCrit.put("$lte", end);
             matchAndList.add(new BasicDBObject(refPosPathWithTrailingDot + ReferencePosition.FIELDNAME_START_SITE, posCrit));
         }
-        if (variantType != null)
-            matchAndList.add(new BasicDBObject(VariantData.FIELDNAME_TYPE, variantType));
+        if (variantTypes != null && !variantTypes.isEmpty())
+            matchAndList.add(new BasicDBObject(VariantData.FIELDNAME_TYPE, new BasicDBObject("$in", variantTypes)));
         BasicDBObject match = new BasicDBObject("$match", new BasicDBObject("$and", matchAndList));
         
         BasicDBObject limit = new BasicDBObject("$limit", 1);
@@ -515,7 +550,7 @@ public class Helper {
         MongoCollection<Document> usedVarColl = mongoTemplate.getCollection(tmpCollName == null ? mongoTemplate.getCollectionName(VariantData.class) : tmpCollName); 
         if (minMaxresult[0] == null) {
             BasicDBObject sort = new BasicDBObject("$sort", new BasicDBObject(startFieldPath, 1));
-            MongoCursor<Document> cursor = usedVarColl.aggregate(Arrays.asList(match, sort, limit)).iterator();
+            MongoCursor<Document> cursor = usedVarColl.aggregate(Arrays.asList(match, sort, limit)).collation(IExportHandler.collationObj).iterator();	// the collation lets it use the {sequence, start} index, which was created with it (otherwise it may scan the whole collection)
             if (!cursor.hasNext())
                 return false;   // no variant found matching filter
 

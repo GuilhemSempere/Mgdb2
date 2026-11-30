@@ -50,6 +50,7 @@ import org.brapi.v2.model.VariantSet;
 import org.bson.Document;
 import org.springframework.beans.factory.ObjectFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.Sort;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.aggregation.Aggregation;
@@ -71,6 +72,7 @@ import org.springframework.stereotype.Component;
 import com.mongodb.BasicDBObject;
 import com.mongodb.MongoCommandException;
 import com.mongodb.MongoNamespace;
+import com.mongodb.MongoWriteException;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoCursor;
 import com.mongodb.client.model.IndexOptions;
@@ -135,7 +137,7 @@ public class MgdbDao {
     @Autowired
     static protected ObjectFactory<HttpSession> httpSessionFactory;
 
-    static protected MgdbDao instance;	// a bit of a hack, allows accessing a singleton to be able to call the non-static loadIndividualsWithAllMetadata
+    static protected MgdbDao instance;	// a bit of a hack, allows accessing a singleton to be able to call the non-static loadIndividualsForUser
 
     @Autowired
     private void setMgdbDao(MgdbDao mgdbDao) {
@@ -259,11 +261,6 @@ public class MgdbDao {
         if (taggedVarColl.countDocuments() == 0)
             throw new Exception("An error occured while preparing database for searches, please check server logs");
     }
-    
-    // kept for backwards compatibility
-//    static public List<String> getVariantTypes(MongoTemplate mongoTemplate, Integer projId) {
-//    	return getVariantTypes(mongoTemplate, Arrays.asList(projId));
-//    }
 
     static public List<String> getVariantTypes(MongoTemplate mongoTemplate, Collection<Integer> projIDs) {
         Query q = new Query();
@@ -281,12 +278,11 @@ public class MgdbDao {
      * Ensures VariantData indexes are correct
      *
      * @param mongoTemplate the mongoTemplate
+     * @param variantColl the variant collection to ensure indexes on
      * @param mongoTemplate if false, skips synonym index creation if none such synonyms found in the first 100000 documents 
      */
-    public static int ensureVariantDataIndexes(MongoTemplate mongoTemplate, boolean fEvenIfNoSuchSynonyms) {
+	public static int ensureVariantDataIndexes(MongoTemplate mongoTemplate, MongoCollection<Document> variantColl, boolean fEvenIfNoSuchSynonyms) {
     	int nResult = 0;
-        MongoCollection<Document> variantColl = mongoTemplate.getCollection(mongoTemplate.getCollectionName(VariantData.class));
-        
         boolean fFoundTypeIndex = false;
         Collection<String> missingSynonymIndexes = new HashSet<>() {{ 
         	add(VariantData.FIELDNAME_SYNONYMS + "." + VariantData.FIELDNAME_SYNONYM_TYPE_ID_ILLUMINA);
@@ -329,6 +325,10 @@ public class MgdbDao {
 	            }
 	        }
         return nResult;
+	}
+
+    public static int ensureVariantDataIndexes(MongoTemplate mongoTemplate, boolean fEvenIfNoSuchSynonyms) {
+    	return ensureVariantDataIndexes(mongoTemplate, mongoTemplate.getCollection(mongoTemplate.getCollectionName(VariantData.class)), fEvenIfNoSuchSynonyms);
     }
 
     /**
@@ -630,13 +630,8 @@ public class MgdbDao {
      * @param samples the sample ids
      * @return the individuals from samples
      */
-    public static List<Individual> getIndividualsFromSamples(final String sModule, final Collection<GenotypingSample> samples) {
-        MongoTemplate mongoTemplate = MongoTemplateManager.get(sModule);
-        ArrayList<Individual> result = new ArrayList<Individual>();
-        for (GenotypingSample sp : samples) {
-            result.add(mongoTemplate.findById(sp.getIndividual(), Individual.class));
-        }
-        return result;
+    public static List<Individual> getIndividualsFromSamples(final MongoTemplate mongoTemplate, final Collection<GenotypingSample> samples) {
+        return mongoTemplate.find(new Query(Criteria.where("_id").in(samples.stream().map(GenotypingSample::getIndividual).distinct().toList())), Individual.class);
     }
 
     public static TreeMap<String /*individual*/, ArrayList<GenotypingSample>> getSamplesByIndividualForProjects(final String sModule, final Collection<Integer> projIDs, final Collection<String> individuals) throws ObjectNotFoundException {
@@ -648,8 +643,8 @@ public class MgdbDao {
         Criteria crit = Criteria.where(GenotypingSample.FIELDNAME_CALLSETS + "." + Callset.FIELDNAME_PROJECT_ID).in(projIDs);
         if (individuals != null)
             crit.andOperator(Criteria.where(GenotypingSample.FIELDNAME_INDIVIDUAL).in(individuals));
-        Query q = new Query(crit);
 
+        Query q = new Query(crit);
         for (GenotypingSample sample : mongoTemplate.find(q, GenotypingSample.class)) {
             ArrayList<GenotypingSample> individualSamples = result.get(sample.getIndividual());
             if (individualSamples == null) {
@@ -768,10 +763,6 @@ public class MgdbDao {
         return result;
     }
     
-    public LinkedHashMap<String, Individual> loadIndividualsForUser(String module, String sUser, Collection<Integer> projIDs, Collection<String> indIDs, LinkedHashMap<String, Set<String>> filters) {
-    	return loadIndividualsForUser(module, sUser, projIDs, indIDs, filters, true);
-    }
-    
     /**
      * @param module the database name (mandatory)
      * @param sUser username for whom to get custom metadata (optional)
@@ -783,9 +774,9 @@ public class MgdbDao {
      * restricted by it, otherwise if projIDs is specified the list is
      * restricted by it, otherwise all database Individuals are returned
      */
-    public LinkedHashMap<String, Individual> loadIndividualsForUser(String module, String sUser, Collection<Integer> projIDs, Collection<String> indIDs, LinkedHashMap<String, Set<String>> filters, boolean fIncludeMetadata) {
+    public LinkedHashMap<String, Individual> loadIndividualsForUser(String module, String sUser, Collection<Integer> projIDs, Collection<String> indIDs, LinkedHashMap<String, Set<String>> filters) {
         MongoTemplate mongoTemplate = MongoTemplateManager.get(module);
-        List<Criteria> crits = new ArrayList<>();
+        List<Criteria> crits = new ArrayList<>();	
         
         if (indIDs == null && Helper.estimDocCount(mongoTemplate, GenotypingProject.class) != 1) // if no list of individuals is provided we may select them by project
         	indIDs = mongoTemplate.findDistinct(projIDs == null || projIDs.isEmpty() ? new Query() : new Query(Criteria.where(GenotypingSample.FIELDNAME_CALLSETS + "." + Callset.FIELDNAME_PROJECT_ID).in(projIDs)), GenotypingSample.FIELDNAME_INDIVIDUAL, GenotypingSample.class, String.class);
@@ -815,7 +806,7 @@ public class MgdbDao {
         	.as("cimd"));            	
         	
         	pipeline.add(Aggregation.unwind("$cimd", true));
-        	pipeline.add(Aggregation.project().and(MergeObjects.mergeValuesOf("$" + Individual.SECTION_ADDITIONAL_INFO, "$cimd." + Individual.SECTION_ADDITIONAL_INFO)).as(Individual.SECTION_ADDITIONAL_INFO));
+        	pipeline.add(Aggregation.project().andInclude(Individual.FIELDNAME_POPULATION).and(MergeObjects.mergeValuesOf("$" + Individual.SECTION_ADDITIONAL_INFO, "$cimd." + Individual.SECTION_ADDITIONAL_INFO)).as(Individual.SECTION_ADDITIONAL_INFO));
 
             if (filters != null)
     	        for (Entry<String, Set<String>> filterEntry : filters.entrySet()) {
@@ -1101,15 +1092,25 @@ public class MgdbDao {
 	        	LOG.debug("Removed " + geneCacheRemovalResult.getDeletedCount() + " gene cache entries from module " + sModule);
 		}
 
-        new Thread() {
-            public void run() {
-                long nRemovedVrdCount = mongoTemplate.remove(new Query(Criteria.where("_id." + VariantRunDataId.FIELDNAME_PROJECT_ID).is(nProjectId)), VariantRunData.class).getDeletedCount();
-                if (nRemovedVrdCount > 0) {
-	                LOG.info("Removed " + nRemovedVrdCount + " VRD records for project " + nProjectId + " of module " + sModule);
-	    	        fAnythingRemoved.set(true);
-                }
-            }
-        }.start();	// we can do this asynchronously because even if we're re-importing with the same project name it's going to be assigned a new ID 
+		new Thread(() -> {
+		    try {
+		        long nRemovedVrdCount = mongoTemplate.remove(
+		            new Query(Criteria.where("_id." + VariantRunDataId.FIELDNAME_PROJECT_ID).is(nProjectId)),
+		            VariantRunData.class
+		        ).getDeletedCount();
+
+		        if (nRemovedVrdCount > 0) {
+		        	LOG.info("Removed " + nRemovedVrdCount + " VRD records for project " + nProjectId + " of module " + sModule);
+		            fAnythingRemoved.set(true);
+		        }
+		    }
+		    catch (DataIntegrityViolationException e) {
+		        if (isCollectionDroppedError(e))
+		            LOG.debug("Ignoring VRD cleanup failure because database/collection was dropped while cleanup was running");
+		        else
+		            LOG.error("Unexpected VRD cleanup failure", e);
+		    }
+		}).start();	// we can do this asynchronously because even if we're re-importing with the same project name it's going to be assigned a new ID 
         LOG.info("Launched async VRD cleanup for project " + nProjectId + " of module " + sModule);
         
         Update update = new Update();
@@ -1140,6 +1141,17 @@ public class MgdbDao {
         return true;
     }
 
+    private static boolean isCollectionDroppedError(Throwable t) {
+        while (t != null) {
+            if (t instanceof MongoWriteException) {
+                MongoWriteException mwe = (MongoWriteException) t;
+                if (mwe.getError() != null && mwe.getError().getCode() == 175)
+                    return true;
+            }
+            t = t.getCause();
+        }
+        return false;
+    }
 
     public static boolean removeRunAndRelatedRecords(String sModule, int nProjectId, String sRun) throws Exception {
     	return removeRunAndRelatedRecords(sModule, nProjectId, sRun, true);
@@ -1199,6 +1211,14 @@ public class MgdbDao {
 			fAnythingRemoved.set(true);
         }
 		
+		// as removeProjectAndRelatedRecords does for the whole project: variants no longer refer to the run (searches filtering on projects rely on this list)
+		Criteria runCriteria = Criteria.where(Run.FIELDNAME_PROJECT_ID).is(nProjectId).and(Run.FIELDNAME_RUNNAME).is(sRun);
+		UpdateResult runRefRemovalResult = mongoTemplate.updateMulti(new Query(Criteria.where(VariantData.FIELDNAME_RUNS).elemMatch(runCriteria)), new Update().pull(VariantData.FIELDNAME_RUNS, new Query(runCriteria)), VariantData.class);
+		if (runRefRemovalResult.getModifiedCount() > 0) {
+			LOG.info("Removed " + runRefRemovalResult.getModifiedCount() + " references to run " + sRun + " of project " + nProjectId + " in variants collection of module " + sModule);
+			fAnythingRemoved.set(true);
+		}
+
 		Thread vrdCleanupThread = new Thread() {
             public void run() {
                 long nRemovedVrdCount = mongoTemplate.remove(new Query(new Criteria().andOperator(Criteria.where("_id." + VariantRunDataId.FIELDNAME_PROJECT_ID).is(nProjectId), Criteria.where("_id." + VariantRunDataId.FIELDNAME_RUNNAME).is(sRun))), VariantRunData.class).getDeletedCount();

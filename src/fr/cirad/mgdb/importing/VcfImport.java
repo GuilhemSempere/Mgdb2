@@ -1,23 +1,13 @@
-/*******************************************************************************
- * MGDB - Mongo Genotype DataBase
- * Copyright (C) 2016 - 2019, <CIRAD> <IRD>
- *
- * This program is free software: you can redistribute it and/or modify it under
- * the terms of the GNU Affero General Public License, version 3 as published by
- * the Free Software Foundation.
- *
- * This program is distributed in the hope that it will be useful, but WITHOUT
- * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
- * FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for more
- * details.
- *
- * See <http://www.gnu.org/licenses/agpl.html> for details about GNU General
- * Public License V3.
- *******************************************************************************/
 package fr.cirad.mgdb.importing;
 
+import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.UncheckedIOException;
+import java.net.URISyntaxException;
+import java.nio.ByteBuffer;
+import java.nio.channels.SeekableByteChannel;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -26,21 +16,12 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Set;
-import java.util.Spliterator;
-import java.util.Spliterators;
 import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.ConcurrentLinkedDeque;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.ThreadPoolExecutor;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
-import java.util.stream.StreamSupport;
 
-import fr.cirad.mgdb.importing.parameters.VCFParameters;
-import fr.cirad.mgdb.model.mongo.maintypes.*;
 import org.apache.log4j.Logger;
 import org.bson.types.ObjectId;
 import org.springframework.data.mongodb.core.BulkOperations;
@@ -52,7 +33,14 @@ import org.springframework.data.mongodb.core.query.Update;
 import com.mongodb.bulk.BulkWriteResult;
 
 import fr.cirad.mgdb.importing.base.AbstractGenotypeImport;
+import fr.cirad.mgdb.importing.parameters.VCFParameters;
+import fr.cirad.mgdb.model.mongo.maintypes.Assembly;
+import fr.cirad.mgdb.model.mongo.maintypes.DBVCFHeader;
 import fr.cirad.mgdb.model.mongo.maintypes.DBVCFHeader.VcfHeaderId;
+import fr.cirad.mgdb.model.mongo.maintypes.GenotypingProject;
+import fr.cirad.mgdb.model.mongo.maintypes.Sequence;
+import fr.cirad.mgdb.model.mongo.maintypes.VariantData;
+import fr.cirad.mgdb.model.mongo.maintypes.VariantRunData;
 import fr.cirad.mgdb.model.mongo.subtypes.ReferencePosition;
 import fr.cirad.mgdb.model.mongo.subtypes.Run;
 import fr.cirad.mgdb.model.mongo.subtypes.SampleGenotype;
@@ -60,9 +48,15 @@ import fr.cirad.mgdb.model.mongo.subtypes.VariantRunDataId;
 import fr.cirad.mgdb.model.mongodao.MgdbDao;
 import fr.cirad.tools.Helper;
 import fr.cirad.tools.ProgressIndicator;
+import htsjdk.samtools.util.BlockCompressedInputStream;
 import htsjdk.tribble.AbstractFeatureReader;
+import htsjdk.tribble.CloseableTribbleIterator;
+import htsjdk.tribble.FeatureCodec;
 import htsjdk.tribble.FeatureReader;
-import htsjdk.variant.bcf2.BCF2Codec;
+import htsjdk.tribble.TribbleIndexedFeatureReader;
+import htsjdk.tribble.readers.AsciiLineReader;
+import htsjdk.tribble.readers.LineIterator;
+import htsjdk.tribble.readers.LineIteratorImpl;
 import htsjdk.variant.variantcontext.Allele;
 import htsjdk.variant.variantcontext.Genotype;
 import htsjdk.variant.variantcontext.VariantContext;
@@ -75,67 +69,37 @@ import htsjdk.variant.vcf.VCFHeader;
 import htsjdk.variant.vcf.VCFHeaderLineType;
 import htsjdk.variant.vcf.VCFInfoHeaderLine;
 
-/**
- * The Class VcfImport.
- */
 public class VcfImport extends AbstractGenotypeImport<VCFParameters> {
 
-    /**
-     * The Constant LOG.
-     */
     private static final Logger LOG = Logger.getLogger(VariantData.class);
 
     public static final String ANNOTATION_FIELDNAME_EFF = "EFF";
     public static final String ANNOTATION_FIELDNAME_ANN = "ANN";
     public static final String ANNOTATION_FIELDNAME_CSQ = "CSQ";
 
+    @SuppressWarnings({"unchecked", "rawtypes"})
     private FeatureReader<VariantContext> reader;
     private Iterator<VariantContext> variantIterator;
 
-    /**
-     * The m_process id.
-     */
-    //private String m_processID;
-
-    /**
-     * Instantiates a new vcf import.
-     */
     public VcfImport() {
         this("random_process_" + System.currentTimeMillis() + "_" + Math.random());
     }
 
-    /**
-     * Instantiates a new vcf import.
-     */
     public VcfImport(boolean fCloseContextAfterImport, boolean fAllowNewAssembly) {
         this();
-    	m_fCloseContextAfterImport = fCloseContextAfterImport;
+        m_fCloseContextAfterImport = fCloseContextAfterImport;
         m_fAllowNewAssembly = fAllowNewAssembly;
     }
 
-    /**
-     * Instantiates a new vcf import.
-     *
-     * @param processID the process id
-     */
     public VcfImport(String processID) {
         m_processID = processID;
     }
 
-    /**
-     * Instantiates a new vcf import.
-     */
     public VcfImport(String processID, boolean fCloseContextAfterImport) {
         this(processID);
-    	m_fCloseContextAfterImport = fCloseContextAfterImport;
+        m_fCloseContextAfterImport = fCloseContextAfterImport;
     }
 
-    /**
-     * The main method.
-     *
-     * @param args the arguments
-     * @throws Exception the exception
-     */
     public static void main(String[] args) throws Exception {
         if (args.length < 6)
             throw new Exception("You must pass 6 parameters as arguments: DATASOURCE name, PROJECT name, RUN name, TECHNOLOGY string, VCF file, and assembly name! An optional 7th parameter supports values '1' (empty project data before importing) and '2' (empty all variant data before importing, including marker list)");
@@ -169,14 +133,33 @@ public class VcfImport extends AbstractGenotypeImport<VCFParameters> {
     }
 
     /**
-     *
-     *
-     *
+     * Task class for dispatching variant processing
+     * MINIMAL - just carries the raw VariantContextHologram and the ID for routing
      */
+    private static class VariantTask {
+        public static final VariantTask POISON_PILL = new VariantTask(null);
+        
+        final VariantContextHologram vcfEntry;
+        /** ID of the existing variant matching this entry, or else of the one to create: resolved once, by the dispatcher (generated IDs must not be generated twice) */
+        final String variantId;
+        /** Phase-block ID of each genotype, in getGenotypesOrderedByName() order (null where unphased), or null if none is phased: see {@link #assignPhaseBlocks} */
+        final Comparable[] phaseIds;
+
+        VariantTask(VariantContextHologram vcfEntry) {
+            this(vcfEntry, null, null);
+        }
+
+        VariantTask(VariantContextHologram vcfEntry, String variantId, Comparable[] phaseIds) {
+            this.vcfEntry = vcfEntry;
+            this.variantId = variantId;
+            this.phaseIds = phaseIds;
+        }
+    }
+
     @Override
     protected long doImport(VCFParameters params, MongoTemplate mongoTemplate, GenotypingProject project, ProgressIndicator progress, Integer projectId) throws Exception {
         String sModule = params.getModule();
-        String sProject = params.getRun();
+        String sProject = params.getProject();
         String sRun = params.getRun();
         String assemblyName = params.getAssemblyName();
         Map<String, String> sampleToIndividualMap = params.getSampleToIndividualMap();
@@ -189,7 +172,7 @@ public class VcfImport extends AbstractGenotypeImport<VCFParameters> {
                 String desc = headerLine.getDescription().replaceAll("\\(", "").replaceAll("\\)", "");
                 desc = desc.substring(1 + desc.indexOf(":")).replace("'", "");
                 String[] fields = desc.split("\\|");
-                for (int i = 0; i<fields.length; i++) {
+                for (int i = 0; i < fields.length; i++) {
                     String trimmedField = fields[i].trim();
                     if (/*EFF*/ "Gene_Name".equals(trimmedField) || /*EFF*/ "Gene_ID".equals(trimmedField) || /*CSQ or ANN*/ "Gene".equals(trimmedField)) {
                         geneIdAnnotationPos = i;
@@ -212,8 +195,6 @@ public class VcfImport extends AbstractGenotypeImport<VCFParameters> {
             }
         }
 
-
-
         mongoTemplate.save(new DBVCFHeader(new VcfHeaderId(project.getId(), sRun), header));
 
         progress.addStep("Header was written for project " + sProject + " and run " + sRun);
@@ -225,145 +206,119 @@ public class VcfImport extends AbstractGenotypeImport<VCFParameters> {
         Assembly assembly = createAssemblyIfNeeded(mongoTemplate, assemblyName);
         HashMap<String, String> existingVariantIDs = buildSynonymToIdMapForExistingVariants(mongoTemplate, true, assembly == null ? null : assembly.getId());
 
-        int nNumberOfVariantsToSaveAtOnce = -1;
         variantIterator = reader.iterator();
         progress.addStep("Processing variant lines");
         progress.moveToNextStep();
 
-        AtomicInteger totalProcessedVariantCount = new AtomicInteger(0);
-        String generatedIdBaseString = Long.toHexString(System.currentTimeMillis());
+        AtomicInteger totalWrittenVariantCount = new AtomicInteger(0);
 
-        int nNConcurrentThreads = Math.max(1, Runtime.getRuntime().availableProcessors());
-
-        BlockingQueue<Runnable> saveServiceQueue = new LinkedBlockingQueue<Runnable>(saveServiceQueueLength(nNConcurrentThreads));
-        ExecutorService saveService = new ThreadPoolExecutor(1, saveServiceThreads(nNConcurrentThreads), 30, TimeUnit.SECONDS, saveServiceQueue, new ThreadPoolExecutor.CallerRunsPolicy());
+        int nImportThreads = getImportWorkerCount();
+        BlockingQueue<VariantTask>[] workerQueues = createWorkerQueues(nImportThreads);
+        
         final Collection<Integer> assemblyIDs = mongoTemplate.findDistinct(new Query(), "_id", Assembly.class, Integer.class);
         if (assemblyIDs.isEmpty())
-            assemblyIDs.add(null);	// old-style, assembly-less DB
+            assemblyIDs.add(null);
 
-        List<VariantContextHologram> vcChunk = new ArrayList<>();
-        HashMap<String /*individual*/, Comparable> phasingGroups = new HashMap<String /*individual*/, Comparable>();
-        final ConcurrentLinkedDeque<Thread> importThreads = new ConcurrentLinkedDeque<>();
-        final MongoTemplate finalMongoTemplate = mongoTemplate;
         final GenotypingProject finalProject = project;
-        final int finalEffectAnnotationPos = effectAnnotationPos, finalGeneIdAnnotationPos = geneIdAnnotationPos;
-        boolean fDbAlreadyContainedVariants = mongoTemplate.findOne(new Query() {{ fields().include("_id"); }}, VariantData.class) != null;
+        final MongoTemplate finalMongoTemplate = mongoTemplate;
+        final Integer nAssemblyId = assembly == null ? null : assembly.getId();
+        final int finalEffectAnnotationPos = effectAnnotationPos;
+        final int finalGeneIdAnnotationPos = geneIdAnnotationPos;
+        Comparable[] phaseBlockStarts = new Comparable[header.getNGenotypeSamples()];	// only used by the dispatcher (see assignPhaseBlocks)
+        Object[] currentPhaseSets = new Object[header.getNGenotypeSamples()];	// likewise
+        HashSet<String> distinctEncounteredGeneNames = new HashSet<>();
+
         createCallSetsSamplesIndividuals(header.getSampleNamesInOrder(), mongoTemplate, project.getId(), sRun, sampleToIndividualMap, progress);
         setSamplesPersisted(true);
 
-        // loop over each variation
-        final Integer nAssemblyId = assembly == null ? null : assembly.getId();
-        final int projId = project.getId();
-        HashSet<String> distinctEncounteredGeneNames = new HashSet<>();
-        while (variantIterator.hasNext()) {
-            if (progress.getError() != null || progress.isAborted())
-                break;
-
-            VariantContext vcfEntry = variantIterator.next();
-            if (vcfEntry.getCommonInfo().hasAttribute(""))
-                vcfEntry.getCommonInfo().removeAttribute("");   // working around cases where the info field accidentally ends with a semicolon
-            vcChunk.add(new VariantContextHologram(vcfEntry));
-            if (nNumberOfVariantsToSaveAtOnce == -1) {
-                nNumberOfVariantsToSaveAtOnce = (int) (vcfEntry.getSampleNames().isEmpty() ? nMaxChunkSize : Math.max(1, Math.ceil((float) nMaxChunkSize / (/*nNConcurrentThreads * */vcfEntry.getSampleNames().size()))));
-                LOG.info("Importing project '" + sProject + "' into " + sModule + " by chunks of size " + nNumberOfVariantsToSaveAtOnce + " using " + nNConcurrentThreads + " threads");
-            }
-
-            if (vcChunk.size() == nNumberOfVariantsToSaveAtOnce || !variantIterator.hasNext()) {
-                final List<VariantContextHologram> vcChunkToImport = vcChunk;
-                Thread t = new Thread() {
-                    public void run() {
-                        try
-                        {
-                            List<VariantData> unsavedVariants = new ArrayList<>();
-                            List<VariantRunData> unsavedRuns = new ArrayList<>();
-                            for (VariantContextHologram vcfEntry : vcChunkToImport) {
-                                if (progress.getError() != null || progress.isAborted())
-                                    return;
-
-                                String variantId = null;
-                                for (String variantDescForPos : getIdentificationStrings(vcfEntry.getType().toString(), vcfEntry.getContig(), (long) vcfEntry.getStart(), Arrays.asList(new String[] {vcfEntry.getID()})))
-                                {
-                                    variantId = existingVariantIDs.get(variantDescForPos);
-                                    if (variantId != null)
-                                        break;
-                                }
-
-                                if (variantId == null && fSkipMonomorphic) {
-                                    String[] distinctGTs = StreamSupport.stream(Spliterators.spliteratorUnknownSize(vcfEntry.getGenotypesOrderedByName().iterator(), Spliterator.ORDERED), false).map(gt -> gt.getGenotypeString()).filter(gt -> gt.charAt(0) != '.').distinct().toArray(String[]::new);
-                                    if (distinctGTs.length == 0 || (distinctGTs.length == 1 && Arrays.stream(distinctGTs[0].split("/")).distinct().count() < 2))
-                                        continue; // skip non-variant positions that are not already known
-                                }
-
-                                VariantData variant = variantId == null || !fDbAlreadyContainedVariants ? null : finalMongoTemplate.findById(variantId, VariantData.class);
-                                if (variant == null) {
-                                    if (vcfEntry.hasID()) {
-                                        variant = new VariantData((ObjectId.isValid(vcfEntry.getID()) ? "_" : "") + vcfEntry.getID());
-                                        totalProcessedVariantCount.getAndIncrement();
-                                    }
-                                    else
-                                        variant = new VariantData(generatedIdBaseString + String.format(String.format("%09x", totalProcessedVariantCount.getAndIncrement())));
-                                }
-                                else
-                                    totalProcessedVariantCount.getAndIncrement();
-
-                                variant.getRuns().add(new Run(projId, sRun));
-
-                                unsavedVariants.add(variant);
-                                VariantRunData runToSave = addVcfDataToVariant(finalMongoTemplate, header, variant, nAssemblyId, vcfEntry, finalProject, sRun, phasingGroups, finalEffectAnnotationPos, finalGeneIdAnnotationPos);
-                                if (!unsavedRuns.contains(runToSave)) {
-                                    unsavedRuns.add(runToSave);
-                                    Collection<String> variantGenes = (Collection<String>) runToSave.getAdditionalInfo().get(VariantRunData.FIELDNAME_ADDITIONAL_INFO_EFFECT_GENE);
-                                    if (variantGenes != null)
-                                        distinctEncounteredGeneNames.addAll((Collection<? extends String>) variantGenes);
-                                }
-
-                                finalProject.getAlleleCounts().add(variant.getKnownAlleles().size());    // it's a Set so it will only be added if it's not already present
-                                finalProject.getVariantTypes().add(vcfEntry.getType().toString());   // it's a Set so it will only be added if it's not already present
-
-                                for (Integer asmId : assemblyIDs) {
-                                    ReferencePosition rp = variant.getReferencePosition(asmId);
-                                    if (rp != null)
-                                        finalProject.getContigs(asmId).add(rp.getSequence());
-                                }
-                            }
-
-                            saveChunk(unsavedVariants, unsavedRuns, existingVariantIDs, finalMongoTemplate, progress, saveService);
-                            progress.setCurrentStepProgress(totalProcessedVariantCount.get());
-                            if (!importThreads.contains(this) && progress.getCurrentStepProgress() % (vcChunkToImport.size()*50) == 0)
-                                LOG.debug(progress.getCurrentStepProgress() + " lines processed");
-                        }
-                        catch (Exception e)
-                        {
-                            progress.setError("Error occured importing variant number " + (totalProcessedVariantCount.get() + 1) + " (" + vcfEntry.getType().toString() + ":" + vcfEntry.getContig() + ":" + vcfEntry.getStart() + "): " + e.getMessage());
-                            LOG.error("Error", e);
-                        }
-                        finally {
-                            importThreads.remove(this);
-                        }
+        // Start workers
+        Thread[] importThreads = new Thread[nImportThreads];
+        for (int threadIndex = 0; threadIndex < nImportThreads; threadIndex++) {
+            final int workerIndex = threadIndex;
+            importThreads[threadIndex] = new Thread() {
+                @Override
+                public void run() {
+                    try {
+                        processVariantTasks(
+                            workerQueues[workerIndex],
+                            finalMongoTemplate,
+                            nAssemblyId,
+                            finalProject,
+                            sRun,
+                            assemblyIDs,
+                            progress,
+                            totalWrittenVariantCount,
+                            existingVariantIDs,
+                            header,
+                            finalEffectAnnotationPos,
+                            finalGeneIdAnnotationPos,
+                            distinctEncounteredGeneNames
+                        );
+                    } catch (Throwable t) {
+                        progress.setError("Worker " + workerIndex + " failed: " + t.getMessage());
+                        LOG.error(progress.getError(), t);
                     }
-                };
-
-                if (importThreads.size() < nNConcurrentThreads - 1) {
-                    importThreads.add(t);
-                    t.start();
                 }
-                else
-                    t.run();
-
-                vcChunk = new ArrayList<>();
-            }
+            };
+            importThreads[threadIndex].start();
         }
+
+        // --- DISPATCHER RUNS IN MAIN THREAD ---
+        try {
+            int chunkSize = 0;
+            int totalDispatched = 0;
+            
+            while (variantIterator.hasNext() && progress.getError() == null && !progress.isAborted()) {
+                VariantContext vcfEntry = variantIterator.next();
+                
+                if (vcfEntry.getCommonInfo().hasAttribute(""))
+                    vcfEntry.getCommonInfo().removeAttribute("");
+                
+                VariantContextHologram hologram = new VariantContextHologram(vcfEntry);
+
+                // Done here, in file order, rather than by the workers (which see variants in no particular order): the variant's ID, whether it is
+                // skipped, and its phase-block IDs, which depend on the variants before it (a generated ID must also only be generated once)
+                String variantId = resolveVariantId(hologram, existingVariantIDs);
+                if (fSkipMonomorphic && !existingVariantIDs.containsKey(variantId) && isMonomorphic(hologram))
+                    continue;	// only for new variants
+                Comparable[] phaseIds = assignPhaseBlocks(hologram, ObjectId.isValid(variantId) ? "_" + variantId : variantId /* as the variant is stored */, phaseBlockStarts, currentPhaseSets);
+
+                if (chunkSize == 0) {
+                    chunkSize = (int) (vcfEntry.getSampleNames().isEmpty() ? 
+                        nMaxChunkSize : 
+                        Math.max(1, Math.ceil((float) nMaxChunkSize / vcfEntry.getSampleNames().size())));
+                    LOG.info("Importing by chunks of size " + chunkSize);
+                }
+                
+                // --- MINIMAL DISPATCHER: Just route based on ID ---
+                String providedId = hologram.hasID() && !".".equals(hologram.getID()) && !hologram.getID().isEmpty() ? 
+                    hologram.getID() : 
+                    hologram.getContig() + "_" + hologram.getStart();
+                
+                if (!dispatch(workerQueues[Math.floorMod(providedId.hashCode(), nImportThreads)], new VariantTask(hologram, variantId, phaseIds), progress))
+                    break;
+            }
+
+            for (BlockingQueue<VariantTask> queue : workerQueues)
+                dispatch(queue, VariantTask.POISON_PILL, progress);
+            
+            LOG.info("Dispatcher finished: " + totalDispatched + " variants dispatched");
+            
+        } catch (Exception e) {
+            progress.setError("Dispatcher failed: " + e.getMessage());
+            LOG.error(progress.getError(), e);
+        }
+
+        // Wait for workers to finish
+        for (int i = 0; i < nImportThreads; i++)
+            importThreads[i].join();
+
         reader.close();
-
-        for (Thread t : importThreads)
-            t.join();
-
-        saveService.shutdown();
-        saveService.awaitTermination(Integer.MAX_VALUE, TimeUnit.DAYS);
 
         if (progress.getError() != null || progress.isAborted())
             return 0;
 
+        // Build gene list cache
         if (!distinctEncounteredGeneNames.isEmpty()) {
             progress.addStep("Building gene list cache");
             progress.moveToNextStep();
@@ -382,36 +337,452 @@ public class VcfImport extends AbstractGenotypeImport<VCFParameters> {
                 LOG.info("Database " + sModule + ": " + wr.getModifiedCount() + " documents updated in " + MgdbDao.COLLECTION_NAME_GENE_CACHE);
         }
 
-        //LOG.info("VcfImport took " + (System.currentTimeMillis() - before) / 1000 + "s for " + totalProcessedVariantCount + " records");
-        return totalProcessedVariantCount.get();
+        return totalWrittenVariantCount.get();
     }
 
-    @Override
-    protected void initReader(VCFParameters params) throws IOException {
-        if (params.isfIsBCF()) {
-            BCF2Codec bc = new BCF2Codec();
-            reader = AbstractFeatureReader.getFeatureReader(params.getMainFileUrl().toString(), bc, false);
-        } else {
-            VCFCodec vc = new VCFCodec();
-            reader = AbstractFeatureReader.getFeatureReader(params.getMainFileUrl().toString(), vc, false);
+    /**
+     * Worker method that processes variant tasks
+     * Saves based on accumulated variants, not a counter
+     */
+    private void processVariantTasks(
+            BlockingQueue<VariantTask> queue,
+            MongoTemplate mongoTemplate,
+            Integer nAssemblyId,
+            GenotypingProject project,
+            String sRun,
+            Collection<Integer> assemblyIDs,
+            ProgressIndicator progress,
+            AtomicInteger totalWrittenVariantCount,
+            HashMap<String, String> existingVariantIDs,
+            VCFHeader header,
+            int effectAnnotationPos,
+            int geneIdAnnotationPos,
+            HashSet<String> distinctEncounteredGeneNames) throws Exception {
+        
+        HashSet<VariantData> unsavedVariants = new HashSet<>();
+        HashSet<VariantRunData> unsavedRuns = new HashSet<>();
+        HashMap<String, VariantData> variantCache = new HashMap<>();
+        
+        int sampleCount = header.getSampleNamesInOrder().size();
+        int chunkSize = Math.max(1, Math.min(1000, (int) Math.ceil((float) nMaxChunkSize / Math.max(1, sampleCount))));
+        
+        while (true) {
+            VariantTask task = queue.take();
+            if (task == VariantTask.POISON_PILL || progress.getError() != null || progress.isAborted())
+                break;
+            
+            VariantContextHologram hologram = task.vcfEntry;
+            String variantId = task.variantId;
+
+            // Get or load variant from cache
+            VariantData variant = variantCache.get(variantId);
+            if (variant == null) {
+                variant = mongoTemplate.findById(variantId, VariantData.class);
+                if (variant == null) {
+                    String id = ObjectId.isValid(variantId) ? "_" + variantId : variantId;
+                    variant = new VariantData(id);
+                }
+                variantCache.put(variantId, variant);
+            }
+            
+            // Add run and process
+            variant.getRuns().add(new Run(project.getId(), sRun));
+            
+            VariantRunData runToSave = addVcfDataToVariant(
+                mongoTemplate,
+                header,
+                variant,
+                nAssemblyId,
+                hologram,
+                project,
+                sRun,
+                task.phaseIds,
+                effectAnnotationPos,
+                geneIdAnnotationPos,
+                distinctEncounteredGeneNames
+            );
+            
+            if (variant.getKnownAlleles().size() > 0) {
+                if (!unsavedVariants.contains(variant)) {
+                    unsavedVariants.add(variant);
+                }
+                if (!unsavedRuns.contains(runToSave)) {
+                    unsavedRuns.add(runToSave);
+                }
+                
+                for (Integer asmId : assemblyIDs) {
+                    ReferencePosition rp = variant.getReferencePosition(asmId);
+                    project.getContigs(asmId).add(rp == null ? "" : rp.getSequence());
+                }
+                project.getVariantTypes().add(variant.getType());
+                project.getAlleleCounts().add(variant.getKnownAlleles().size());
+            }
+            
+            if (unsavedVariants.size() >= chunkSize) {
+                persistVariantsAndGenotypes(!existingVariantIDs.isEmpty(), mongoTemplate, 
+                    unsavedVariants, unsavedRuns);
+                progress.setCurrentStepProgress(totalWrittenVariantCount.addAndGet(unsavedVariants.size()));
+                
+                variantCache.clear();
+                unsavedVariants = new HashSet<>();
+                unsavedRuns = new HashSet<>();
+            }
+
         }
-        variantIterator = reader.iterator();
+        
+        // Save remaining
+        if (!unsavedVariants.isEmpty()) {
+            persistVariantsAndGenotypes(!existingVariantIDs.isEmpty(), mongoTemplate, 
+                unsavedVariants, unsavedRuns);
+            progress.setCurrentStepProgress(totalWrittenVariantCount.addAndGet(unsavedVariants.size()));
+        }
+    }
+
+    /** Whether the entry's called genotypes all hold one same allele (phased or not), see {@link VCFParameters#isSkipMonomorphic()} */
+    private static boolean isMonomorphic(VariantContextHologram hologram) {
+        Set<String> calledAlleles = new HashSet<>();
+        for (Genotype genotype : hologram.getGenotypesOrderedByName())
+            for (Allele allele : genotype.getAlleles())
+                if (allele.isCalled() && calledAlleles.add(allele.getBaseString()) && calledAlleles.size() > 1)
+                    return false;
+        return true;
+    }
+
+    /**
+     * Assigns each phased genotype of the entry the ID of its phase block, i.e. of the variant its sample's current block
+     * started at: the sample's first entry, or its last entry with a called but unphased genotype (the rule Gigwa always
+     * applied), so that exports (see AbstractVariantData.toVariantContext) write genotypes phased exactly where they were.
+     * Depends on the entries before this one, hence must be called in file order.
+     *
+     * @param storedVariantId  ID the variant is stored under
+     * A phased genotype carrying a PS field (as Gigwa's own exports write) instead belongs to the block of the sample's previous one
+     * if it has the same PS, and otherwise starts a new block, unphased genotypes being transparent then (VCF: phased genotypes with
+     * the same PS are in the same phase set).
+     *
+     * @param phaseBlockStarts for each sample (in getGenotypesOrderedByName() order, which is the same for all entries),
+     *                         ID of the variant its current phase block started at; updated here
+     * @param currentPhaseSets for each sample (same order), the PS of its last phased genotype if it had one, and the variant its block started at (PhaseSetBlock); updated here
+     * @return the phase-block ID of each genotype, in getGenotypesOrderedByName() order (null where unphased), or null if none is phased
+     */
+    /** A sample's current phase set (PS) and the ID of the variant where the corresponding block started, see assignPhaseBlocks */
+    private record PhaseSetBlock(String phaseSet, Comparable blockStart) {}
+
+    private static Comparable[] assignPhaseBlocks(VariantContextHologram hologram, String storedVariantId, Comparable[] phaseBlockStarts, Object[] currentPhaseSets) {
+        Comparable[] phaseIds = null;
+        int genotypeIndex = -1;
+        for (Genotype genotype : hologram.getGenotypesOrderedByName()) {
+            genotypeIndex++;
+            boolean isPhased = genotype.isPhased();
+            Object phaseSet = isPhased ? genotype.getAnyAttribute(VCFConstants.PHASE_SET_KEY) : null;
+            if (phaseSet != null && !VCFConstants.MISSING_VALUE_v4.equals(phaseSet.toString())) {	// explicit phase set: a block lasts as long as the sample's PS does
+                PhaseSetBlock current = (PhaseSetBlock) currentPhaseSets[genotypeIndex];
+                if (current == null || !current.phaseSet().equals(phaseSet.toString()))
+                    currentPhaseSets[genotypeIndex] = current = new PhaseSetBlock(phaseSet.toString(), storedVariantId);
+                phaseBlockStarts[genotypeIndex] = current.blockStart();
+                if (phaseIds == null)
+                    phaseIds = new Comparable[phaseBlockStarts.length];
+                phaseIds[genotypeIndex] = current.blockStart();
+                continue;
+            }
+            if (isPhased)
+                currentPhaseSets[genotypeIndex] = null;	// a phased genotype without PS ends the phase set (unphased ones are transparent to it)
+            if (phaseBlockStarts[genotypeIndex] == null || (!isPhased && !genotype.isNoCall()))
+                phaseBlockStarts[genotypeIndex] = storedVariantId;
+            if (isPhased) {
+                if (phaseIds == null)
+                    phaseIds = new Comparable[phaseBlockStarts.length];
+                phaseIds[genotypeIndex] = phaseBlockStarts[genotypeIndex];
+            }
+        }
+        return phaseIds;
+    }
+
+    /** ID of the existing variant matching this VCF entry, or else ID to use for creating it */
+    private String resolveVariantId(VariantContextHologram hologram, HashMap<String, String> existingVariantIDs) {
+		String variantId = null;
+		boolean hasValidId = hologram.hasID() && !".".equals(hologram.getID()) && !hologram.getID().isEmpty();
+
+		List<String> idAndSynonyms = hasValidId ? Arrays.asList(new String[]{hologram.getID()}) : null;
+		try {
+			for (String variantDescForPos : getIdentificationStrings(hologram.getType().toString(), hologram.getContig(), (long) hologram.getStart(), idAndSynonyms)) {
+		        variantId = existingVariantIDs.get(variantDescForPos);
+		        if (variantId != null)
+		        	break;
+			}
+		} catch (Exception e) {		// No position and no ID - will create new variant
+		    LOG.debug("Cannot build identification strings: " + e.getMessage());
+		}
+
+		if (variantId == null) {	// Not found, create new variant
+		    if (hasValidId)
+		        variantId = (ObjectId.isValid(hologram.getID()) ? "_" : "") + hologram.getID();
+		    else
+		        variantId = generateFallbackVariantId();
+		}
+		return variantId;
+    }
+
+    private static class SeekableByteChannelAdapter implements SeekableByteChannel {
+        private final InputStream inputStream;
+        private long position = 0;
+        private boolean open = true;
+        
+        public SeekableByteChannelAdapter(InputStream inputStream) {
+            this.inputStream = inputStream;
+        }
+        
+        @Override
+        public int read(ByteBuffer dst) throws IOException {
+            if (!open) throw new java.nio.channels.ClosedChannelException();
+            
+            int remaining = dst.remaining();
+            if (remaining == 0) return 0;
+            
+            byte[] buffer = new byte[remaining];
+            int bytesRead = inputStream.read(buffer);
+            
+            if (bytesRead > 0) {
+                dst.put(buffer, 0, bytesRead);
+                position += bytesRead;
+            }
+            
+            return bytesRead;
+        }
+        
+        @Override
+        public int write(ByteBuffer src) throws IOException {
+            throw new UnsupportedOperationException("Write not supported");
+        }
+        
+        @Override
+        public long position() throws IOException {
+            return position;
+        }
+        
+        @Override
+        public SeekableByteChannel position(long newPosition) throws IOException {
+            if (newPosition != position) {
+                throw new UnsupportedOperationException("Seeking not supported on decompressed BGZF stream");
+            }
+            return this;
+        }
+        
+        @Override
+        public long size() throws IOException {
+            return -1;
+        }
+        
+        @Override
+        public SeekableByteChannel truncate(long size) throws IOException {
+            throw new UnsupportedOperationException("Truncate not supported");
+        }
+        
+        @Override
+        public boolean isOpen() {
+            return open;
+        }
+        
+        @Override
+        public void close() throws IOException {
+            if (open) {
+                open = false;
+                inputStream.close();
+            }
+        }
+    }
+    
+    private static class NonSeekableByteChannel implements SeekableByteChannel {
+        private final InputStream inputStream;
+        private long position = 0;
+        private boolean open = true;
+        
+        public NonSeekableByteChannel(InputStream inputStream) {
+            this.inputStream = inputStream;
+        }
+        
+        @Override
+        public int read(ByteBuffer dst) throws IOException {
+            if (!open) throw new java.nio.channels.ClosedChannelException();
+            
+            int remaining = dst.remaining();
+            if (remaining == 0) return 0;
+            
+            byte[] buffer = new byte[remaining];
+            int bytesRead = inputStream.read(buffer);
+            
+            if (bytesRead > 0) {
+                dst.put(buffer, 0, bytesRead);
+                position += bytesRead;
+            }
+            
+            return bytesRead;
+        }
+        
+        @Override
+        public int write(ByteBuffer src) throws IOException {
+            throw new UnsupportedOperationException();
+        }
+        
+        @Override
+        public long position() throws IOException {
+            return position;
+        }
+        
+        @Override
+        public SeekableByteChannel position(long newPosition) throws IOException {
+            if (newPosition != position) {
+                throw new UnsupportedOperationException("Cannot seek on decompressed stream");
+            }
+            return this;
+        }
+        
+        @Override
+        public long size() throws IOException {
+            return -1;
+        }
+        
+        @Override
+        public SeekableByteChannel truncate(long size) throws IOException {
+            throw new UnsupportedOperationException();
+        }
+        
+        @Override
+        public boolean isOpen() {
+            return open;
+        }
+        
+        @Override
+        public void close() throws IOException {
+            if (open) {
+                open = false;
+                inputStream.close();
+            }
+        }
     }
 
     @Override
-    protected void closeResource() throws IOException {
+    protected void initReader(VCFParameters params) throws IOException, URISyntaxException {
+        String urlString = params.getMainFileUrl().toString();
+        boolean fIsRemoteFile = !urlString.startsWith("file:/");
+        
+        final FeatureCodec codec = params.isBCF() ? new RelaxedBCF2Codec() : new VCFCodec();
+        boolean fIsCompressed;
+        
+        if (params.isBCF()) {
+            InputStream testIS = params.getMainFileUrl().openStream();
+            if (!testIS.markSupported())
+                testIS = new BufferedInputStream(testIS);
+            testIS.mark(2);
+            int byte1 = testIS.read();
+            int byte2 = testIS.read();
+            testIS.close();
+            fIsCompressed = (byte1 == 0x1f && byte2 == 0x8b);
+            
+            this.reader = new FlexibleBCFReader(params.getMainFileUrl(), codec, fIsCompressed);
+        } else {
+            fIsCompressed = urlString.toLowerCase().endsWith(".gz");
+            
+            if (!fIsRemoteFile || !fIsCompressed)
+                this.reader = AbstractFeatureReader.getFeatureReader(urlString, codec, false);
+            else {
+                this.reader = (FeatureReader<VariantContext>) new TribbleIndexedFeatureReader<VariantContext, LineIterator>(urlString, codec, false) {
+                    @Override
+                    public CloseableTribbleIterator<VariantContext> iterator() {
+                        try {
+                            InputStream rawStream = new EightKBAlignedHTTPStream(params.getMainFileUrl());
+                            InputStream decompressedStream = new BlockCompressedInputStream(rawStream);
+                            final LineIterator lineIterator = new LineIteratorImpl(AsciiLineReader.from(decompressedStream));
+                            codec.readHeader(lineIterator);
+                            
+                            return new CloseableTribbleIterator<VariantContext>() {
+                                private final SingleLineIterator singleLineIterator = new SingleLineIterator();
+                                
+                                @Override
+                                public boolean hasNext() { return lineIterator.hasNext(); }
 
+                                @Override
+                                public VariantContext next() {
+                                    String line = lineIterator.next();
+                                    if (line == null) return null;
+                                    singleLineIterator.setLine(line);
+                                    
+                                    try {
+                                        return codec.decode(singleLineIterator);
+                                    } catch (IOException e) {
+                                        throw new UncheckedIOException("Failed to decode variant", e);
+                                    }
+                                }
+                                
+                                @Override
+                                public void remove() { throw new UnsupportedOperationException(); }
+                                
+                                @Override
+                                public void close() {
+                                    try {
+                                        decompressedStream.close();
+                                    } catch (IOException e) {
+                                        LOG.error("Failed to close stream", e);
+                                    }
+                                }
+                                
+                                @Override
+                                public java.util.Iterator<VariantContext> iterator() { return this; }
+                                
+                                final class SingleLineIterator implements LineIterator {
+                                    private String currentLine;
+                                    private boolean consumed;
+                                    
+                                    public void setLine(String line) {
+                                        this.currentLine = line;
+                                        this.consumed = false;
+                                    }
+                                    
+                                    @Override
+                                    public boolean hasNext() {
+                                        return !consumed && currentLine != null;
+                                    }
+                                    
+                                    @Override
+                                    public String next() {
+                                        if (consumed || currentLine == null) {
+                                            throw new NoSuchElementException();
+                                        }
+                                        consumed = true;
+                                        return currentLine;
+                                    }
+                                    
+                                    @Override
+                                    public String peek() {
+                                        return consumed ? null : currentLine;
+                                    }
+                                    
+                                    @Override
+                                    public void remove() {
+                                        throw new UnsupportedOperationException();
+                                    }
+                                }
+                            };
+                        } catch (Exception e) {
+                            throw new RuntimeException("Failed to initialize custom iterator", e);
+                        }
+                    }
+                };
+            }
+        }
+
+        this.variantIterator = reader.iterator();
     }
+
+    @Override
+    protected void closeResource() throws IOException {}
 
     @Override
     protected Integer findPloidyLevel(MongoTemplate mongoTemplate, Integer nPloidyParam, ProgressIndicator progress) throws IOException {
         Iterator<VariantContext> variantIterator = reader.iterator();
         int nPloidy = 0, i = 0;
-        while (variantIterator.hasNext() && i++ < 100 && nPloidy == 0)
-        {
+        while (variantIterator.hasNext() && i++ < 100 && nPloidy == 0) {
             VariantContext vcfEntry = variantIterator.next();
-            if (vcfEntry.getCommonInfo().getAttribute("CNV") == null)
-            {
+            if (vcfEntry.getCommonInfo().getAttribute("CNV") == null) {
                 nPloidy = vcfEntry.getMaxPloidy(0);
                 LOG.info("Found ploidy level of " + nPloidy + " for " + vcfEntry.getType() + " variant " + vcfEntry.getContig() + ":" + vcfEntry.getStart());
                 break;
@@ -420,24 +791,34 @@ public class VcfImport extends AbstractGenotypeImport<VCFParameters> {
         return nPloidy;
     }
 
-	/**
-     * Adds the vcf data to variant.
-     *
-     * @param mongoTemplate the mongo template
-     * @param header the VCF Header
-     * @param variantToFeed the variant to feed
-     * @param nAssemblyId the assembly id
-     * @param vc the VariantContextHologram
-     * @param project the project
-     * @param runName the run name
-     * @param phasingGroup the phasing group
-     * @param effectAnnotationPos the effect annotation pos
-     * @param geneIdAnnotationPos the gene name annotation pos
-     * @return the variant run data
-     * @throws Exception the exception
-     */
-    private VariantRunData addVcfDataToVariant(MongoTemplate mongoTemplate, VCFHeader header, VariantData variantToFeed, Integer nAssemblyId, VariantContextHologram vc, GenotypingProject project, String runName, HashMap<String /*individual*/, Comparable> phasingGroup, int effectAnnotationPos, int geneIdAnnotationPos) throws Exception
-    {
+    private VariantRunData addVcfDataToVariant(
+            MongoTemplate mongoTemplate,
+            VCFHeader header,
+            VariantData variantToFeed,
+            Integer nAssemblyId,
+            VariantContextHologram vc,
+            GenotypingProject project,
+            String runName,
+            Comparable[] phaseIds,
+            int effectAnnotationPos,
+            int geneIdAnnotationPos,
+            HashSet<String> distinctEncounteredGeneNames) throws Exception {
+        
+        int initialAlleleCount = variantToFeed.getKnownAlleles().size();
+        
+        // Safety check: verify the variant matches the position
+//        if (nAssemblyId != null && vc != null) {
+//            ReferencePosition pos = variantToFeed.getReferencePosition(nAssemblyId);
+//            if (pos != null) {
+//                if (!pos.getSequence().equals(vc.getContig()) || pos.getStartSite() != vc.getStart()) {
+//                    throw new Exception("Variant position mismatch: DB has " + 
+//                        pos.getSequence() + ":" + pos.getStartSite() + 
+//                        ", VCF has " + vc.getContig() + ":" + vc.getStart() +
+//                        " for variant " + variantToFeed.getId());
+//                }
+//            }
+//        }
+        
         if (variantToFeed.getType() == null || Type.NO_VARIATION.toString().equals(variantToFeed.getType()))
             variantToFeed.setType(vc.getType().toString());
         else if (null != vc.getType() && Type.NO_VARIATION != vc.getType() && !variantToFeed.getType().equals(vc.getType().toString()))
@@ -455,12 +836,15 @@ public class VcfImport extends AbstractGenotypeImport<VCFParameters> {
                 knownAlleleList.add(vcAllele);
         variantToFeed.setKnownAlleles(knownAlleleList);
 
-        if (variantToFeed.getReferencePosition(nAssemblyId) == null) // otherwise we leave it as it is (had some trouble with overridden end-sites)
+        if (vc.getContig() != null && vc.getStart() != null && variantToFeed.getReferencePosition(nAssemblyId) == null)
             variantToFeed.setReferencePosition(nAssemblyId, new ReferencePosition(vc.getContig(), vc.getStart(), (long) vc.getEnd()));
 
         VariantRunData vrd = new VariantRunData(new VariantRunDataId(project.getId(), runName, variantToFeed.getId()));
 
-        // main VCF fields that are stored as additional info in the DB
+        Map<String, Integer> knownAlleleStringToIndexMap = new HashMap<>();
+        for (int i = 0; i < knownAlleleList.size(); i++)
+            knownAlleleStringToIndexMap.put(knownAlleleList.get(i), i);
+
         if (vc.isFullyDecoded())
             vrd.getAdditionalInfo().put(VariantData.FIELD_FULLYDECODED, true);
         if (vc.hasLog10PError())
@@ -470,9 +854,8 @@ public class VcfImport extends AbstractGenotypeImport<VCFParameters> {
         if (vc.filtersWereApplied())
             vrd.getAdditionalInfo().put(VariantData.FIELD_FILTERS, vc.getFilters().size() > 0 ? Helper.arrayToCsv(",", vc.getFilters()) : VCFConstants.PASSES_FILTERS_v4);
 
-        List<String> aiEffect = new ArrayList<String>(), aiGene = new ArrayList<String>();
+        List<String> aiEffect = new ArrayList<>(), aiGene = new ArrayList<>();
 
-        // actual VCF info fields
         Map<String, Object> attributes = vc.getAttributes();
         for (String key : attributes.keySet()) {
             if (geneIdAnnotationPos != -1 && (ANNOTATION_FIELDNAME_EFF.equals(key) || ANNOTATION_FIELDNAME_ANN.equals(key) || ANNOTATION_FIELDNAME_CSQ.equals(key))) {
@@ -481,10 +864,10 @@ public class VcfImport extends AbstractGenotypeImport<VCFParameters> {
                 for (String effect : effectList) {
                     for (String effectDesc : effect.split(",")) {
                         String sEffect = null;
-                        int parenthesisPos = !ANNOTATION_FIELDNAME_EFF.equals(key) ? -1 /* parenthesis can also be used in ANN or CSQ, but differently */ : effectDesc.indexOf("(");
+                        int parenthesisPos = !ANNOTATION_FIELDNAME_EFF.equals(key) ? -1 : effectDesc.indexOf("(");
                         List<String> fields = Helper.split(effectDesc.substring(parenthesisPos + 1).replaceAll("\\)", ""), "|");
                         if (parenthesisPos > 0)
-                            sEffect = effectDesc.substring(0, parenthesisPos);  // snpEff version < 4.1
+                            sEffect = effectDesc.substring(0, parenthesisPos);
                         else if (effectAnnotationPos != -1)
                             sEffect = fields.get(effectAnnotationPos);
                         if (sEffect != null)
@@ -499,6 +882,8 @@ public class VcfImport extends AbstractGenotypeImport<VCFParameters> {
                         project.getEffectAnnotations().add(variantEffectAnnotation);
                     }
                 }
+                if (aiGene != null)
+                    distinctEncounteredGeneNames.addAll(aiGene);
             }
 
             Object attrVal = vc.getAttributes().get(key);
@@ -523,32 +908,27 @@ public class VcfImport extends AbstractGenotypeImport<VCFParameters> {
             }
         }
 
-        // genotype fields
         Iterator<Genotype> genotypes = vc.getGenotypesOrderedByName().iterator();
-        Map<String, Integer> knownAlleleStringToIndexMap = new HashMap<>();
-        for (int i=0; i<knownAlleleList.size(); i++)
-            knownAlleleStringToIndexMap.put(knownAlleleList.get(i), i);
-
+        int genotypeIndex = -1;	// position in getGenotypesOrderedByName(), which phaseIds is aligned on
         while (genotypes.hasNext()) {
             Genotype genotype = genotypes.next();
+            genotypeIndex++;
 
             boolean isPhased = genotype.isPhased();
             String sIndOrSpId = genotype.getSampleName();
 
-            Comparable phasedGroup = phasingGroup.get(sIndOrSpId);
-            if (phasedGroup == null || (!isPhased && !genotype.isNoCall()))
-                phasingGroup.put(sIndOrSpId, variantToFeed.getId());
-
-            List<String> gtAllelesAsStrings = genotype.getAlleles().stream().map(allele -> allele.getBaseString()).collect(Collectors.toList());
+            List<String> gtAllelesAsStrings = genotype.getAlleles().stream()
+                .map(allele -> allele.getBaseString())
+                .collect(Collectors.toList());
 
             String gtCode = VariantData.rebuildVcfFormatGenotype(knownAlleleStringToIndexMap, gtAllelesAsStrings, isPhased, false);
             if ("1/0".equals(gtCode))
-                gtCode = "0/1"; // convert to "0/1" so that MAF queries can work reliably
+                gtCode = "0/1";
 
             SampleGenotype aGT = new SampleGenotype(gtCode);
             if (isPhased) {
                 aGT.getAdditionalInfo().put(VariantData.GT_FIELD_PHASED_GT, VariantData.rebuildVcfFormatGenotype(knownAlleleStringToIndexMap, gtAllelesAsStrings, isPhased, true));
-                aGT.getAdditionalInfo().put(VariantData.GT_FIELD_PHASED_ID, phasingGroup.get(sIndOrSpId));
+                aGT.getAdditionalInfo().put(VariantData.GT_FIELD_PHASED_ID, phaseIds[genotypeIndex]);	// assigned by the dispatcher, in file order (see assignPhaseBlocks)
             }
             if (genotype.hasGQ()) {
                 aGT.getAdditionalInfo().put(VariantData.GT_FIELD_GQ, genotype.getGQ());
@@ -556,12 +936,12 @@ public class VcfImport extends AbstractGenotypeImport<VCFParameters> {
             if (genotype.hasDP()) {
                 aGT.getAdditionalInfo().put(VariantData.GT_FIELD_DP, genotype.getDP());
             }
-            boolean fSkipPlFix = false; // for performance
+            boolean fSkipPlFix = false;
             if (genotype.hasAD()) {
                 int[] adArray = genotype.getAD(), originalAdArray = adArray;
                 adArray = VariantData.fixAdFieldValue(adArray, vc.getAlleles(), knownAlleleList);
                 if (originalAdArray == adArray)
-                    fSkipPlFix = true;  // if AD was correct then PL is too
+                    fSkipPlFix = true;
                 aGT.getAdditionalInfo().put(VariantData.GT_FIELD_AD, Helper.arrayToCsv(",", adArray));
             }
             if (genotype.hasPL()) {
@@ -586,9 +966,12 @@ public class VcfImport extends AbstractGenotypeImport<VCFParameters> {
             if (genotype.isFiltered())
                 aGT.getAdditionalInfo().put(VariantData.FIELD_FILTERS, genotype.getFilters());
 
-            if (genotype.isCalled() || !aGT.getAdditionalInfo().isEmpty())  // otherwise there's no point in persisting an empty object
-            	vrd.getSampleGenotypes().put(m_providedIdToCallsetMap.get(sIndOrSpId).getId(), aGT);
+            if (genotype.isCalled() || !aGT.getAdditionalInfo().isEmpty())
+                vrd.getSampleGenotypes().put(m_providedIdToCallsetMap.get(sIndOrSpId).getId(), aGT);
         }
+
+        if (project.getId() > 1 || project.getRuns().size() > 0)
+            updateExistingVrdAlleles(mongoTemplate, initialAlleleCount, variantToFeed);
 
         vrd.setKnownAlleles(variantToFeed.getKnownAlleles());
         vrd.setPositions(variantToFeed.getPositions());
@@ -598,15 +981,9 @@ public class VcfImport extends AbstractGenotypeImport<VCFParameters> {
         return vrd;
     }
 
-    /**
-     *
-     * @author sempere
-     * This is some kind of DAO for VariantContext, needed because the latter is not thread-safe
-     *
-     */
     static public class VariantContextHologram {
         private Type type;
-        private List<Allele>  alleles;
+        private List<Allele> alleles;
         private Iterable<Genotype> genotypesOrderedByName;
         private Map<String, Object> attributes;
         private boolean filtersWereApplied;
@@ -615,8 +992,8 @@ public class VcfImport extends AbstractGenotypeImport<VCFParameters> {
         private String source;
         private boolean hasLog10PError;
         private boolean isFullyDecoded;
-        private long start;
-        private long end;
+        private Integer start;
+        private Integer end;
         private String contig;
         private List<Allele> alternateAlleles;
         private Allele reference;
@@ -645,94 +1022,31 @@ public class VcfImport extends AbstractGenotypeImport<VCFParameters> {
             reference = vc.getReference();
         }
 
-        public boolean hasID() {
-            return hasID;
+        public boolean hasID() { return hasID; }
+        public boolean isVariant() { return isVariant; }
+        public String getID() { return id; }
+        public Type getType() { return type; }
+        public List<Allele> getAlleles() { return alleles; }
+        public Iterable<Genotype> getGenotypesOrderedByName() { return genotypesOrderedByName; }
+        public Map<String, Object> getAttributes() { return attributes; }
+        public boolean filtersWereApplied() { return filtersWereApplied; }
+        public Set<String> getFilters() { return filters; }
+        public double getPhredScaledQual() { return phredScaledQual; }
+        public String getSource() { return source; }
+        public boolean hasLog10PError() { return hasLog10PError; }
+        public boolean isFullyDecoded() { return isFullyDecoded; }
+        public Integer getStart() { return start; }
+        public Integer getEnd() { return end; }
+        public String getContig() { return contig; }
+        public List<Allele> getAlternateAlleles() { return alternateAlleles; }
+        public Allele getReference() { return reference; }
+        
+        public void setContig(String contig) {
+            this.contig = contig;
         }
 
-        public boolean isVariant() {
-            return isVariant;
+        public void setStart(Integer start) {
+            this.start = start;
         }
-
-        public String getID() {
-            return id;
-        }
-
-        public Type getType() {
-            return type;
-        }
-
-        public List<Allele>  getAlleles() {
-            return alleles;
-        }
-
-        public Iterable<Genotype> getGenotypesOrderedByName() {
-            return genotypesOrderedByName;
-        }
-
-        public Map<String, Object> getAttributes() {
-            return attributes;
-        }
-
-        public boolean filtersWereApplied() {
-            return filtersWereApplied;
-        }
-
-        public Set<String> getFilters() {
-            return filters;
-        }
-
-        public double getPhredScaledQual() {
-            return phredScaledQual;
-        }
-
-        public String getSource() {
-            return source;
-        }
-
-        public boolean hasLog10PError() {
-            return hasLog10PError;
-        }
-
-        public boolean isFullyDecoded() {
-            return isFullyDecoded;
-        }
-
-        public long getStart() {
-            return start;
-        }
-
-        public long getEnd() {
-            return end;
-        }
-
-        public String getContig() {
-            return contig;
-        }
-
-        public List<Allele> getAlternateAlleles() {
-            return alternateAlleles;
-        }
-
-        public Allele getReference() {
-            return reference;
-        }
-
     }
-
-//    public static void printGenotypes(int j, int k, String genotype)
-//    {
-//       if (genotype.length()==k)
-//       {
-//           LOG.info("genotype " + genotype + " has length " + k);
-//       }
-//       else
-//       {
-//           for (int a=0; a<j; ++a)
-//           {
-//               String s = "" + (char)(a+65);
-//               s += genotype;
-//               printGenotypes(a+1, k, s);
-//           }
-//       }
-//    }
-}
+}

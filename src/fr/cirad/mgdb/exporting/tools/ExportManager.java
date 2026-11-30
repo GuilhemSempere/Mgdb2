@@ -70,8 +70,8 @@ import fr.cirad.tools.AlphaNumericComparator;
 import fr.cirad.tools.Helper;
 import fr.cirad.tools.ProgressIndicator;
 import fr.cirad.tools.mongo.MongoTemplateManager;
+import fr.cirad.tools.query.AdaptiveTaskSubmitter;
 import fr.cirad.tools.query.GroupedExecutor;
-import fr.cirad.tools.query.GroupedExecutor.TaskWrapper;
 
 import javax.ejb.ObjectNotFoundException;
 
@@ -141,8 +141,9 @@ public class ExportManager
     
     private File[] chunkGenotypeFiles;
     private File[] chunkVariantFiles;
+    private File[] chunkAnnotationFiles;
     private File[] chunkWarningFiles;
-    
+   
 	private File dataExtractionFolder;
 
     public static final CodecRegistry pojoCodecRegistry = CodecRegistries.fromRegistries(MongoClientSettings.getDefaultCodecRegistry(), CodecRegistries.fromProviders(PojoCodecProvider.builder().register(new IntKeyMapPropertyCodecProvider()).automatic(true).build()));
@@ -258,12 +259,18 @@ public class ExportManager
         chunkGenotypeFiles = new File[chunkExportTasks.length];
         if (exportWriter.writesVariantFiles())
         	chunkVariantFiles = new File[chunkExportTasks.length];
+        chunkAnnotationFiles = new File[chunkExportTasks.length];
         chunkWarningFiles = new File[chunkExportTasks.length];
         
         LOG.debug("Exporting from " + varColl.getNamespace().getCollectionName() + " in " + chunkExportTasks.length + " chunks of size " + nQueryChunkSize);
         
         ExecutorService executor = MongoTemplateManager.getExecutor(module);
         String taskGroup = "export_" + System.currentTimeMillis() + "_" + progress.getProcessId();
+        /* When maxQueryThreads_<host> is configured, the shared pool's size bounds how many chunks are exported at once, as for searches
+         * (tuning that number from measured latency proved counterproductive there). Unlike search chunks, each export chunk holds its list
+         * of variant IDs until processed, so the number of chunks queued or running is bounded too, to twice the pool's size: enough to
+         * always have chunks ready for freed threads, without holding a large export's whole ID list in memory. Otherwise, it is tuned. */
+        AdaptiveTaskSubmitter submitter = executor instanceof GroupedExecutor ? AdaptiveTaskSubmitter.withFixedLimit((GroupedExecutor) executor, taskGroup, 2 * ((GroupedExecutor) executor).getMaximumPoolSize()) : new AdaptiveTaskSubmitter(executor, taskGroup);
         
         AtomicInteger nChunkIndex = new AtomicInteger(0), nNextChunkToAppendToMainOS = new AtomicInteger(0), nSpeedEstimationCompletedQueryCount = new AtomicInteger(0);
         AtomicLong timeSpentReadingWithoutProjectStage = new AtomicLong(0), timeSpentReadingWithProjectStage = new AtomicLong(0);
@@ -276,6 +283,9 @@ public class ExportManager
 	        		for (Future<Void> t : chunkExportTasks)
 	        			if (t != null)
 	        				t.cancel(true);
+	                for (File f : chunkAnnotationFiles)
+	                	if (f != null)
+	                		f.delete();
 	                for (File f : chunkWarningFiles)
 	                	if (f != null)
 	                		f.delete();
@@ -293,9 +303,9 @@ public class ExportManager
 	            			if (progress.isAborted() || progress.getError() != null)
 	            				return;
 	
-	            			OutputStream genotypeChunkOS = null, variantChunkOS = null, warningChunkOS = null;
+	            			OutputStream genotypeChunkOS = null, variantChunkOS = null, annotationOS = null, warningChunkOS = null;
 	            			try {
-		            			File genotypeChunkFile = File.createTempFile(nFinalChunkIndex + "__genotypes__", "__" + taskGroup, dataExtractionFolder), warningChunkFile = File.createTempFile(nFinalChunkIndex + "__warnings__", "__" + taskGroup, dataExtractionFolder);
+		            			File genotypeChunkFile = File.createTempFile(nFinalChunkIndex + "__genotypes__", "__" + taskGroup, dataExtractionFolder), annotationChunkFile = File.createTempFile(nFinalChunkIndex + "__annotations__", "__" + taskGroup, dataExtractionFolder), warningChunkFile = File.createTempFile(nFinalChunkIndex + "__warnings__", "__" + taskGroup, dataExtractionFolder);
 		            			chunkGenotypeFiles[nFinalChunkIndex - 1] = genotypeChunkFile;
 
 		            			genotypeChunkOS = new BufferedOutputStream(new FileOutputStream(genotypeChunkFile), 16384);
@@ -304,6 +314,8 @@ public class ExportManager
 			            			chunkVariantFiles[nFinalChunkIndex - 1] = variantChunkFile;
 			            			variantChunkOS = new BufferedOutputStream(new FileOutputStream(variantChunkFile), 16384);
 		            			}
+		            			chunkAnnotationFiles[nFinalChunkIndex - 1] = annotationChunkFile;
+		            			annotationOS = new BufferedOutputStream(new FileOutputStream(annotationChunkFile), 16384);
 		            			chunkWarningFiles[nFinalChunkIndex - 1] = warningChunkFile;
 		            			warningChunkOS = new BufferedOutputStream(new FileOutputStream(warningChunkFile), 16384);
 		            			
@@ -378,12 +390,13 @@ public class ExportManager
 		                        }
 
 	                            progress.setCurrentStepProgress(extractedChunks.size() * 100l / chunkGenotypeFiles.length);
-		                        exportWriter.writeChunkRuns(chunkMarkerRunsToWrite.values(), chunkMarkerIDs, genotypeChunkOS, variantChunkOS, warningChunkOS);
+		                        exportWriter.writeChunkRuns(nFinalChunkIndex - 1, chunkMarkerRunsToWrite.values(), chunkMarkerIDs, genotypeChunkOS, variantChunkOS, annotationOS, warningChunkOS);
 		                        
 		        		    	// make sure data is completely written out before the files get read
 		        		        genotypeChunkOS.close();
 	            				if (variantChunkOS != null)
 									variantChunkOS.close();
+	            				annotationOS.close();
 								warningChunkOS.close();
 		                        extractedChunks.add(nFinalChunkIndex - 1);
 		                        previousVarId = null;
@@ -391,6 +404,8 @@ public class ExportManager
 		                        // early cleanup to avoid having too many empty files all over the place
 		        		        if (exportWriter.writesVariantFiles() && chunkVariantFiles[nFinalChunkIndex - 1] != null && chunkVariantFiles[nFinalChunkIndex - 1].length() == 0) 
 		        		        	chunkVariantFiles[nFinalChunkIndex - 1].delete();	// only keep non-empty files
+		        		        if (chunkAnnotationFiles[nFinalChunkIndex - 1] != null && chunkAnnotationFiles[nFinalChunkIndex - 1].length() == 0) 
+		        		        	chunkAnnotationFiles[nFinalChunkIndex - 1].delete();	// only keep non-empty files
 		        		        if (chunkWarningFiles[nFinalChunkIndex - 1] != null && chunkWarningFiles[nFinalChunkIndex - 1].length() == 0) 
 		        		        	chunkWarningFiles[nFinalChunkIndex - 1].delete();	// only keep non-empty files
 
@@ -426,8 +441,12 @@ public class ExportManager
 	            		throw new Exception("All expected (" + chunkExportTasks.length + ") export chunks already processed but markerCursor still had " + nRemaining + " elements! markerCount=" + markerCount + " and " + callSetIDsToExport.size() + " samples");
 	            	}
 
-            		chunkExportTasks[nFinalChunkIndex - 1] = (Future<Void>) executor.submit(new TaskWrapper(taskGroup, chunkExportThread));
+            		chunkExportTasks[nFinalChunkIndex - 1] = submitter.submit(chunkExportThread);	// blocks while the limit of chunks in flight is reached
 	                currentMarkerIDs = new ArrayList<>(nQueryChunkSize);
+
+	                // append chunks already extracted, so that temporary files don't pile up while we're still submitting
+	                while (extractedChunks.contains(nNextChunkToAppendToMainOS.get()) && nNextChunkToAppendToMainOS.get() < chunkGenotypeFiles.length)
+	                	appendChunkToMainOS(chunkGenotypeFiles[nNextChunkToAppendToMainOS.getAndIncrement()], os);
 	            }
 	        }
 	        
@@ -464,10 +483,7 @@ public class ExportManager
 	        markerCursor.close();
 
 	    	// CRITICAL: Always shutdown the group, even if there was an error
-	        if (executor instanceof GroupedExecutor)
-	        	((GroupedExecutor) executor).shutdown(taskGroup);
-	        else
-	        	executor.shutdown();
+	        MongoTemplateManager.releaseExecutor(executor, taskGroup);
 
 	        for (int i=0; i<chunkGenotypeFiles.length; i++) {
 		        if (chunkGenotypeFiles[i] != null && chunkGenotypeFiles[i].exists()) 
@@ -514,20 +530,22 @@ public class ExportManager
     }
 
 	public ExportOutputs getOutputs() {
-		return new ExportOutputs(chunkGenotypeFiles, chunkVariantFiles, chunkWarningFiles);
+		return new ExportOutputs(chunkGenotypeFiles, chunkVariantFiles, chunkAnnotationFiles, chunkWarningFiles);
 	}
     
     public static class ExportOutputs
     {
-        public ExportOutputs(File[] chunkGenotypeFiles, File[] chunkVariantFiles, File[] chunkWarningFiles) {
+        public ExportOutputs(File[] chunkGenotypeFiles, File[] chunkVariantFiles, File[] chunkAnnotationFiles, File[] chunkWarningFiles) {
 			super();
 			this.chunkGenotypeFiles = chunkGenotypeFiles;
 			this.chunkVariantFiles = chunkVariantFiles;
+			this.chunkAnnotationFiles = chunkAnnotationFiles;
 			this.chunkWarningFiles = chunkWarningFiles;
 		}
 
 		private File[] chunkGenotypeFiles;
         private File[] chunkVariantFiles;
+        private File[] chunkAnnotationFiles;
         private File[] chunkWarningFiles;
         private String metadataFileName;
         private String metadataFileContents;
@@ -546,6 +564,10 @@ public class ExportManager
     		return chunkVariantFiles;
     	}
 
+    	public File[] getAnnotationFiles() {
+    		return chunkAnnotationFiles;
+    	}
+    	
     	public File[] getWarningFiles() {
     		return chunkWarningFiles;
     	}
@@ -589,6 +611,15 @@ public class ExportManager
 			return fWritesVariantFile;
 		}
 
-		abstract public void writeChunkRuns(Collection<Collection<VariantRunData>> markerRunsToWrite, List<String> orderedMarkerIDs, OutputStream genotypeOS, OutputStream variantOS, OutputStream warningkOS) throws IOException;
+		abstract public void writeChunkRuns(Collection<Collection<VariantRunData>> markerRunsToWrite, List<String> orderedMarkerIDs, OutputStream genotypeOS, OutputStream variantOS, OutputStream annotationOS, OutputStream warningkOS) throws IOException;
+
+		/**
+		 * Called once per chunk (possibly concurrently, chunks being numbered from 0 in output order) instead of the method
+		 * above, which it calls by default: to be overridden by writers whose output for a chunk depends on the chunks
+		 * before it (e.g. VCF phasing).
+		 */
+		public void writeChunkRuns(int chunkIndex, Collection<Collection<VariantRunData>> markerRunsToWrite, List<String> orderedMarkerIDs, OutputStream genotypeOS, OutputStream variantOS, OutputStream annotationOS, OutputStream warningkOS) throws IOException {
+			writeChunkRuns(markerRunsToWrite, orderedMarkerIDs, genotypeOS, variantOS, annotationOS, warningkOS);
+		}
     }
 }
