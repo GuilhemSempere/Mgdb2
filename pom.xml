@@ -223,10 +223,13 @@
             <version>1.1-RELEASE</version>
         </dependency>
 
+		<!-- SnpEff is not published to Maven Central. 5.2c-slim is the official 5.2c uber-jar stripped of bundled libraries
+		     that would clash with ours (htsjdk, jackson, gson, log4j, slf4j, jaxb, commons-io/codec/math3/jexl/logging, junit, ngs).
+		     It is served from the in-project file repository ./repo (see the mgdb2-embedded repository below). -->
 		<dependency>
 			<groupId>org.snpeff</groupId>
 			<artifactId>SnpEff</artifactId>
-			<version>5.2c</version>
+			<version>5.2c-slim</version>
 		</dependency>
 
         <dependency>
@@ -300,6 +303,11 @@
     <repository>
       <id>Spring Plugins</id>
       <url>https://repo.spring.io/plugins-release/</url>
+    </repository>
+    <repository>
+      <!-- holds org.snpeff:SnpEff:5.2c-slim, which is not available from any public repository -->
+      <id>mgdb2-embedded</id>
+      <url>file://${project.basedir}/repo</url>
     </repository>
 
   </repositories>
