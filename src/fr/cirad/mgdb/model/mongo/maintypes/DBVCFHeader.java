@@ -384,8 +384,9 @@ public class DBVCFHeader
 				else if ("mFilterMetaData".equals(key))
 					for (String subKey : ((org.bson.Document) val).keySet())
 					{
-						org.bson.Document subVal = (org.bson.Document) ((org.bson.Document) ((org.bson.Document) val).get(subKey)).get("genericFields");
-						header.getmFilterMetaData().put(subKey, new VCFFilterHeaderLine(subVal.getString("ID"), subVal.getString("Description")));
+						org.bson.Document lineDoc = (org.bson.Document) ((org.bson.Document) val).get(subKey);
+						org.bson.Document subVal = (org.bson.Document) lineDoc.get("genericFields");
+						header.getmFilterMetaData().put(subKey, new VCFFilterHeaderLine(getSimpleHeaderLineId(lineDoc, subKey), subVal.getString("Description")));
 					}
 				else if ("mFormatMetaData".equals(key))
 					for (String subKey : ((org.bson.Document) val).keySet())
@@ -406,8 +407,9 @@ public class DBVCFHeader
 				else if ("mMetaData".equals(key))
 					for (String subKey : ((org.bson.Document) val).keySet())
 					{
-						org.bson.Document subVal = (org.bson.Document) ((org.bson.Document) ((org.bson.Document) val).get(subKey)).get("genericFields");
-						header.getmMetaData().put(subKey, new VCFSimpleHeaderLine(subKey, subVal.getString("ID"), subVal.getString("Description")));
+						org.bson.Document lineDoc = (org.bson.Document) ((org.bson.Document) val).get(subKey);
+						org.bson.Document subVal = (org.bson.Document) lineDoc.get("genericFields");
+						header.getmMetaData().put(subKey, new VCFSimpleHeaderLine(subKey, getSimpleHeaderLineId(lineDoc, subKey), subVal.getString("Description")));
 					}
 				else if (!"_id".equals(key))
 					LOG.info("Unable to deal with org.bson.Document header attribute: " + key);
@@ -416,6 +418,17 @@ public class DBVCFHeader
 		return header;
 	}
 	
+	/**
+	 * Headers persisted with htsjdk 2.x hold the ID within genericFields, whereas htsjdk 3+ only keeps it in the name field.
+	 */
+	private static String getSimpleHeaderLineId(org.bson.Document lineDoc, String fallback) {
+		org.bson.Document genericFields = (org.bson.Document) lineDoc.get("genericFields");
+		String id = genericFields == null ? null : genericFields.getString(VCFSimpleHeaderLine.ID_ATTRIBUTE);
+		if (id == null)
+			id = lineDoc.getString("name");
+		return id != null ? id : fallback;
+	}
+
 	public static Map<String, VCFInfoHeaderLine> mergeInfoHeaders(Collection<DBVCFHeader> headers) {
 	    Map<String, VCFInfoHeaderLine> merged = new LinkedHashMap<>();
 	    for (DBVCFHeader dbHeader : headers) {
