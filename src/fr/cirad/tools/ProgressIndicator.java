@@ -20,7 +20,6 @@ import java.text.NumberFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -77,7 +76,8 @@ public class ProgressIndicator
 	/** The us number format. */
 	static private NumberFormat usNumberFormat = NumberFormat.getNumberInstance(Locale.US);
 
-	static private HashSet<String> cancelledRemovals = new HashSet<>();
+	/** incremented on each registration: a removal scheduled before the latest one is obsolete (see remove()) */
+	private int m_registrationCount = 0;
 
 	/**
 	 * Instantiates a new progress indicator.
@@ -255,17 +255,21 @@ public class ProgressIndicator
 	 */
 	private void remove(int delay)
 	{
+		final ProgressIndicator progress = this;
+		final int registrationCount = m_registrationCount;
 		new Timer().schedule(new TimerTask() {
 		    @Override
 		    public void run() {
-		    	if (cancelledRemovals.contains(m_processId)) {
-		    		LOG.debug("cancelled removal " + (hashCode()  + ": " + getProgressDescription()) + " for process " + m_processId);
-		    		cancelledRemovals.remove(m_processId);
-		    	}
-		    	else {
+		    	// only remove this very indicator, and only if not registered again meanwhile: the process ID may have been reused for a new process
+		    	// (e.g. charts, which a client launches under the same ID), and several removals may be pending (get() schedules one on each call)
+		    	synchronized (progressIndicators) {
+			    	if (progressIndicators.get(m_processId) != progress || m_registrationCount != registrationCount) {
+			    		LOG.debug("cancelled removal " + (progress.hashCode()  + ": " + getProgressDescription()) + " for process " + m_processId);
+			    		return;
+			    	}
 			    	progressIndicators.remove(m_processId);
-			    	LOG.debug("removed " + (hashCode()  + ": " + getProgressDescription()) + " for process " + m_processId);
 		    	}
+		    	LOG.debug("removed " + (progress.hashCode()  + ": " + getProgressDescription()) + " for process " + m_processId);
 		    }
 		}, delay);
 	}
@@ -351,9 +355,10 @@ public class ProgressIndicator
 	public static void registerProgressIndicator(ProgressIndicator progress)
 	{
 //		LOG.debug("adding " + (progress.hashCode()  + ": " + progress.getProgressDescription()) + " for process " + progress.getProcessId());
-		if (progressIndicators.containsKey(progress.getProcessId()))
-			cancelledRemovals.add(progress.getProcessId());		// client is re-querying before we had the time to remove this process from our list: cancel its removal otherwise it won't be able to track it
-		progressIndicators.put(progress.getProcessId(), progress);
+		synchronized (progressIndicators) {
+			progress.m_registrationCount++;	// obsoletes any removal pending for this indicator (see remove()), so that it remains trackable
+			progressIndicators.put(progress.getProcessId(), progress);
+		}
 	}
 
 	/**
